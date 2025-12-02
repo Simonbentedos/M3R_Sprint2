@@ -2,12 +2,13 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import './History.css';
 import AddTransactionModal from '../components/AddTransactionModal';
+import EditTransactionModal from '../components/EditTransactionModal';
 import { useAuth } from '../context/AuthContext';
 import { formatCurrency, CURRENCY } from '../utils/format';
 
 const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
-const categories = [
+const expenseCategories = [
   'Food & Dining',
   'Shopping',
   'Transportation',
@@ -19,6 +20,18 @@ const categories = [
   'Other'
 ];
 
+const incomeCategories = [
+  'Salary',
+  'Allowance',
+  'Commission',
+  'Gift',
+  'Business/Freelance',
+  'Investment',
+  'Others'
+];
+
+const allCategories = [...expenseCategories, ...incomeCategories];
+
 const History = () => {
   const { token } = useAuth();
   const [transactions, setTransactions] = useState([]);
@@ -28,6 +41,7 @@ const History = () => {
   const [sortBy, setSortBy] = useState('date');
   const [showModal, setShowModal] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [editingTransaction, setEditingTransaction] = useState(null);
 
   useEffect(() => {
     fetchTransactions();
@@ -104,7 +118,7 @@ const History = () => {
           onChange={(e) => setCategoryFilter(e.target.value)}
         >
           <option value="all">All Categories</option>
-          {categories.map((cat) => (
+          {allCategories.map((cat) => (
             <option key={cat} value={cat}>{cat}</option>
           ))}
         </select>
@@ -164,8 +178,37 @@ const History = () => {
                   </div>
                   <span className="transaction-date">{formatDate(transaction.date)}</span>
                 </div>
-                <div className={`transaction-amount ${transaction.type}`}>
-                  {transaction.type === 'income' ? '+' : '-'}{`${CURRENCY}${formatCurrency(transaction.amount)}`}
+                <div className="transaction-actions">
+                  <div className={`transaction-amount ${transaction.type}`}>
+                    {transaction.type === 'income' ? '+' : '-'}{`${CURRENCY}${formatCurrency(transaction.amount)}`}
+                  </div>
+                  <div className="transaction-buttons">
+                    <button
+                      className="btn-icon"
+                      title="Edit transaction"
+                      onClick={() => setEditingTransaction(transaction)}
+                    >
+                      ✏️
+                    </button>
+                    <button
+                      className="btn-icon danger"
+                      title="Delete transaction"
+                      onClick={async () => {
+                        const confirmed = window.confirm('Are you sure you want to delete this transaction?');
+                        if (!confirmed) return;
+                        try {
+                          await axios.delete(`${API_URL}/transactions/${transaction.id}`, {
+                            headers: { Authorization: `Bearer ${token}` }
+                          });
+                          fetchTransactions();
+                        } catch (err) {
+                          console.error('Error deleting transaction:', err);
+                        }
+                      }}
+                    >
+                      🗑
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
@@ -177,6 +220,17 @@ const History = () => {
         <AddTransactionModal
           onClose={() => setShowModal(false)}
           onSuccess={handleTransactionAdded}
+        />
+      )}
+
+      {editingTransaction && (
+        <EditTransactionModal
+          transaction={editingTransaction}
+          onClose={() => setEditingTransaction(null)}
+          onSuccess={() => {
+            setEditingTransaction(null);
+            fetchTransactions();
+          }}
         />
       )}
     </div>

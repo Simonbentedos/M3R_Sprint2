@@ -42,7 +42,7 @@ const Dashboard = () => {
         axios.get(`${API_URL}/dashboard/metrics`, config),
         axios.get(`${API_URL}/dashboard/budget`, config),
         axios.get(`${API_URL}/dashboard/categories`, config),
-        axios.get(`${API_URL}/budgets`, config)
+        axios.get(`${API_URL}/dashboard/upcoming`, config)
       ]);
 
       // Normalize numeric fields to ensure numbers (backend may return strings/Decimal128)
@@ -118,7 +118,7 @@ const Dashboard = () => {
           <BudgetCard budget={budget} />
         </div>
         <div className="dashboard-right">
-          <CategoriesCard categories={categories} onAddTransaction={() => setShowModal(true)} />
+          <CategoriesCard categories={categories} />
         </div>
       </div>
 

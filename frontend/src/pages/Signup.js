@@ -48,7 +48,7 @@ const Signup = () => {
       </div>
       <form onSubmit={handleSubmit} className="auth-form">
         <div className="form-group">
-          <label htmlFor="username">Username</label>
+          <label htmlFor="username">Username <span style={{color: 'red'}}>*</span></label>
           <input
             id="username"
             type="text"
@@ -59,7 +59,7 @@ const Signup = () => {
           />
         </div>
         <div className="form-group">
-          <label htmlFor="email">Email</label>
+          <label htmlFor="email">Email <span style={{color: 'red'}}>*</span></label>
           <input
             id="email"
             type="email"
@@ -89,7 +89,7 @@ const Signup = () => {
           </select>
         </div>
         <div className="form-group">
-          <label htmlFor="password">Password</label>
+          <label htmlFor="password">Password <span style={{color: 'red'}}>*</span></label>
           <input
             id="password"
             type="password"

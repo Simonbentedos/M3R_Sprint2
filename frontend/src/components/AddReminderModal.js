@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import './AddReminderModal.css';
 import { useAuth } from '../context/AuthContext';
@@ -6,7 +6,8 @@ import { CURRENCY } from '../utils/format';
 
 const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
-const categories = [
+// Predefined expense categories (same as in AddTransactionModal)
+const PREDEFINED_EXPENSE_CATEGORIES = [
   'Food & Dining',
   'Shopping',
   'Transportation',
@@ -20,12 +21,41 @@ const categories = [
 
 const AddReminderModal = ({ onClose, onSuccess }) => {
   const { token } = useAuth();
-  const [title, setTitle] = useState('');
+  const [categoryName, setCategoryName] = useState('');
   const [amount, setAmount] = useState('0.00');
-  const [category, setCategory] = useState('');
-  const [dueDate, setDueDate] = useState('');
+  const [description, setDescription] = useState('');
+  const [startDate, setStartDate] = useState(new Date().toISOString().split('T')[0]);
+  const [endDate, setEndDate] = useState(() => {
+    const date = new Date();
+    date.setMonth(date.getMonth() + 1);
+    return date.toISOString().split('T')[0];
+  });
+  const [existingCategories, setExistingCategories] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    fetchExistingCategories();
+  }, []);
+
+  const fetchExistingCategories = async () => {
+    try {
+      // Fetch existing expense categories from database
+      const response = await axios.get(`${API_URL}/categories?type=expense`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const expenseCategories = (response.data || []).filter(
+        cat => cat.category_type && cat.category_type.toLowerCase().trim() === 'expense'
+      );
+      setExistingCategories(expenseCategories.map(cat => cat.category_name));
+    } catch (err) {
+      console.error('Error fetching categories:', err);
+      setExistingCategories([]);
+    }
+  };
+
+  // Combine predefined categories with any custom expense categories from database
+  const allCategories = [...new Set([...PREDEFINED_EXPENSE_CATEGORIES, ...existingCategories])].sort();
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -33,21 +63,52 @@ const AddReminderModal = ({ onClose, onSuccess }) => {
     setLoading(true);
 
     try {
-      const reminderData = {
-        category_name: title,
+      if (!categoryName || !amount || !startDate || !endDate) {
+        setError('All required fields must be filled');
+        setLoading(false);
+        return;
+      }
+
+      if (new Date(startDate) > new Date(endDate)) {
+        setError('Start date must be before end date');
+        setLoading(false);
+        return;
+      }
+
+      // Check for overlapping budgets
+      try {
+        const overlapCheck = await axios.get(`${API_URL}/budgets/check-overlap`, {
+          headers: { Authorization: `Bearer ${token}` },
+          params: { category_name: categoryName, start_date: startDate, end_date: endDate }
+        });
+
+        if (overlapCheck.data.hasOverlap) {
+          setError('A budget for this category already exists in the selected date range');
+          setLoading(false);
+          return;
+        }
+      } catch (overlapErr) {
+        // If overlap check fails, continue anyway (backend will also check)
+        console.warn('Overlap check failed:', overlapErr);
+      }
+
+      const budgetData = {
+        category_name: categoryName,
         amount_limit: parseFloat(amount),
-        category_type: category || null,
-        start_date: dueDate,
-        end_date: dueDate
+        category_type: 'expense',
+        start_date: startDate,
+        end_date: endDate,
+        description: description.trim() || null
       };
 
-      await axios.post(`${API_URL}/budgets`, reminderData, {
+      await axios.post(`${API_URL}/budgets`, budgetData, {
         headers: { Authorization: `Bearer ${token}` }
       });
       onSuccess();
     } catch (err) {
-      setError('Failed to add reminder. Please try again.');
-      console.error('Error adding reminder:', err);
+      const errorMsg = err?.response?.data?.error || 'Failed to add budget. Please try again.';
+      setError(errorMsg);
+      console.error('Error adding budget:', err);
     } finally {
       setLoading(false);
     }
@@ -73,20 +134,25 @@ const AddReminderModal = ({ onClose, onSuccess }) => {
 
         <form onSubmit={handleSubmit}>
           <div className="form-group">
-            <label htmlFor="title">Category Name</label>
-            <input
-              type="text"
-              id="title"
-              className="form-input"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g., Groceries"
+            <label htmlFor="categoryName">Category <span style={{color: 'red'}}>*</span></label>
+            <select
+              id="categoryName"
+              className="form-select"
+              value={categoryName}
+              onChange={(e) => setCategoryName(e.target.value)}
               required
-            />
+            >
+              <option value="">Select a category</option>
+              {allCategories.map((catName) => (
+                <option key={catName} value={catName}>
+                  {catName}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="form-group">
-            <label htmlFor="amount">Amount</label>
+            <label htmlFor="amount">Amount Limit <span style={{color: 'red'}}>*</span></label>
             <div className="amount-input-container">
               <span className="currency-symbol">{CURRENCY}</span>
               <input
@@ -102,29 +168,41 @@ const AddReminderModal = ({ onClose, onSuccess }) => {
           </div>
 
           <div className="form-group">
-            <label htmlFor="category">Category</label>
-            <select
-              id="category"
-              className="form-select"
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-            >
-              <option value="">Select a category</option>
-              {categories.map((cat) => (
-                <option key={cat} value={cat}>{cat}</option>
-              ))}
-            </select>
+            <label htmlFor="description">Description</label>
+            <textarea
+              id="description"
+              className="form-textarea"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Describe this budget (optional)"
+              rows="3"
+            />
           </div>
 
           <div className="form-group">
-            <label htmlFor="dueDate">Due Date</label>
+            <label htmlFor="startDate">Start Date <span style={{color: 'red'}}>*</span></label>
             <div className="date-input-container">
               <input
                 type="date"
-                id="dueDate"
+                id="startDate"
                 className="date-input"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
+                value={startDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                required
+              />
+              <span className="date-icon">📅</span>
+            </div>
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="endDate">End Date <span style={{color: 'red'}}>*</span></label>
+            <div className="date-input-container">
+              <input
+                type="date"
+                id="endDate"
+                className="date-input"
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
                 required
               />
               <span className="date-icon">📅</span>
@@ -138,7 +216,7 @@ const AddReminderModal = ({ onClose, onSuccess }) => {
               Cancel
             </button>
             <button type="submit" className="btn-submit" disabled={loading}>
-              {loading ? 'Adding...' : 'Add Reminder'}
+              {loading ? 'Adding...' : 'Add Budget'}
             </button>
           </div>
         </form>

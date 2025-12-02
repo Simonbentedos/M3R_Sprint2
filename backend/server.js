@@ -27,9 +27,18 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', time: new Date().toISOString() });
 });
 
-// PostgreSQL pool
+// PostgreSQL pool with improved configuration
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  max: 20, // Maximum number of clients in the pool
+  idleTimeoutMillis: 30000, // Close idle clients after 30 seconds
+  connectionTimeoutMillis: 2000, // Return an error after 2 seconds if connection could not be established
+});
+
+// Handle pool errors
+pool.on('error', (err, client) => {
+  console.error('Unexpected error on idle client', err);
+  process.exit(-1);
 });
 
 // Helper: auth middleware
@@ -73,6 +82,20 @@ app.post('/api/auth/signup', async (req, res) => {
     );
 
     const user = insertResult.rows[0];
+    
+    // Create default account for new user with proper account name
+    const accountType = req.body.account_type || 'cash';
+    const accountName = accountType === 'default' ? 'Default Account' : 
+                       accountType === 'cash' ? 'Cash Account' :
+                       accountType === 'bank' ? 'Bank Account' :
+                       accountType === 'credit' ? 'Credit Account' : 'Default Account';
+    
+    await pool.query(
+      `INSERT INTO account (user_id, account_name, account_type, balance)
+       VALUES ($1, $2, $3, 0)`,
+      [user.user_id, accountName, accountType === 'default' ? 'cash' : accountType]
+    );
+    
     const token = jwt.sign({ userId: user.user_id }, JWT_SECRET, { expiresIn: '7d' });
 
     res.status(201).json({
@@ -172,23 +195,29 @@ app.get('/api/dashboard/budget', authenticate, async (req, res) => {
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const nextMonthStart = new Date(now.getFullYear(), now.getMonth() + 1, 1);
 
+    // Get active budgets for current month
     const budgetResult = await pool.query(
       `SELECT COALESCE(SUM(b.amount_limit), 0) AS total_budget
        FROM budget b
        WHERE b.user_id = $1
          AND b.start_date <= $2
          AND b.end_date >= $2`,
-      [userId, monthStart]
+      [userId, now]
     );
 
+    // Calculate spent from transactions that match budget categories and date ranges
     const spentResult = await pool.query(
       `SELECT COALESCE(SUM(t.amount), 0) AS total_spent
        FROM transaction t
-       JOIN category c ON t.category_id = c.category_id
-       WHERE c.user_id = $1
+       JOIN account a ON t.account_id = a.account_id
+       JOIN budget b ON t.category_id = b.category_id
+       WHERE a.user_id = $1
          AND t.transaction_type = 'expense'
          AND t.transaction_date >= $2
-         AND t.transaction_date < $3`,
+         AND t.transaction_date < $3
+         AND t.transaction_date >= b.start_date
+         AND t.transaction_date <= b.end_date
+         AND b.user_id = $1`,
       [userId, monthStart, nextMonthStart]
     );
 
@@ -272,8 +301,9 @@ app.get('/api/transactions', authenticate, async (req, res) => {
               t.amount,
               t.transaction_type AS type,
               t.transaction_date AS date,
-              t.note AS description,
-              c.category_name AS category
+              COALESCE(t.note, '') AS description,
+              c.category_name AS category,
+              a.account_name
        FROM transaction t
        JOIN account a ON t.account_id = a.account_id
        LEFT JOIN category c ON t.category_id = c.category_id
@@ -344,27 +374,65 @@ app.get('/api/transactions/export', authenticate, async (req, res) => {
   }
 });
 
+// Get user accounts
+app.get('/api/accounts', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { rows } = await pool.query(
+      `SELECT account_id, account_name, account_type, balance
+       FROM account
+       WHERE user_id = $1
+       ORDER BY account_id`,
+      [userId]
+    );
+    res.json(rows);
+  } catch (error) {
+    console.error('Error fetching accounts:', error);
+    res.status(500).json({ error: 'Failed to fetch accounts' });
+  }
+});
+
 // Create transaction
 app.post('/api/transactions', authenticate, async (req, res) => {
   try {
     const { userId } = req.user;
-    const { type, amount, category, description, date } = req.body;
-    console.log('Create transaction request:', { userId, type, amount, category, date });
-
-    // For simplicity, use a default account per user (create if missing)
-    let account = await pool.query(
-      'SELECT account_id FROM account WHERE user_id = $1 ORDER BY account_id LIMIT 1',
-      [userId]
-    );
-    if (account.rows.length === 0) {
-      account = await pool.query(
-        `INSERT INTO account (user_id, account_name, account_type, balance)
-         VALUES ($1, $2, $3, 0)
-         RETURNING account_id`,
-        [userId, 'Default Account', 'cash']
-      );
+    const { type, amount, category, description, date, account_id, budget_category_id } = req.body;
+    
+    if (!amount || amount <= 0) {
+      return res.status(400).json({ error: 'Amount must be greater than 0' });
     }
-    const accountId = account.rows[0].account_id;
+    
+    if (!date) {
+      return res.status(400).json({ error: 'Date is required' });
+    }
+
+    // Get or create account
+    let accountId = account_id;
+    if (!accountId) {
+      // Use first account or create default
+      let account = await pool.query(
+        'SELECT account_id, account_name FROM account WHERE user_id = $1 ORDER BY account_id LIMIT 1',
+        [userId]
+      );
+      if (account.rows.length === 0) {
+        account = await pool.query(
+          `INSERT INTO account (user_id, account_name, account_type, balance)
+           VALUES ($1, $2, $3, 0)
+           RETURNING account_id, account_name`,
+          [userId, 'Default Account', 'cash']
+        );
+      }
+      accountId = account.rows[0].account_id;
+    } else {
+      // Verify account belongs to user
+      const accountCheck = await pool.query(
+        'SELECT account_id FROM account WHERE account_id = $1 AND user_id = $2',
+        [accountId, userId]
+      );
+      if (accountCheck.rows.length === 0) {
+        return res.status(403).json({ error: 'Invalid account' });
+      }
+    }
 
     // Ensure category exists. If none provided, use or create an 'Uncategorized' category.
     let categoryId = null;
@@ -383,17 +451,180 @@ app.post('/api/transactions', authenticate, async (req, res) => {
     }
     categoryId = cat.rows[0].category_id;
 
+    // Ensure description is properly saved (not null if provided)
+    const noteValue = description && description.trim() ? description.trim() : null;
+
     const insert = await pool.query(
       `INSERT INTO transaction (account_id, category_id, amount, transaction_type, transaction_date, note)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING transaction_id AS id, amount, transaction_type AS type, transaction_date AS date, note AS description`,
-      [accountId, categoryId, amount, type, date, description || null]
+      [accountId, categoryId, amount, type, date, noteValue]
     );
 
     res.status(201).json(insert.rows[0]);
   } catch (error) {
     console.error('Error creating transaction:', error);
-    res.status(500).json({ error: 'Failed to create transaction' });
+    res.status(500).json({ error: 'Failed to create transaction', details: error.message });
+  }
+});
+
+// Update transaction
+app.put('/api/transactions/:id', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const transactionId = Number(req.params.id);
+    const { type, amount, category, description, date, account_id } = req.body;
+
+    if (!transactionId || Number.isNaN(transactionId)) {
+      return res.status(400).json({ error: 'Invalid transaction id' });
+    }
+
+    if (!amount || amount <= 0) {
+      return res.status(400).json({ error: 'Amount must be greater than 0' });
+    }
+
+    if (!date) {
+      return res.status(400).json({ error: 'Date is required' });
+    }
+
+    // Ensure the transaction belongs to the user
+    const existingTx = await pool.query(
+      `SELECT t.transaction_id, t.account_id
+       FROM transaction t
+       JOIN account a ON t.account_id = a.account_id
+       WHERE t.transaction_id = $1 AND a.user_id = $2`,
+      [transactionId, userId]
+    );
+
+    if (existingTx.rows.length === 0) {
+      return res.status(404).json({ error: 'Transaction not found' });
+    }
+
+    // Determine account
+    let accountId = account_id || existingTx.rows[0].account_id;
+
+    // Verify or adjust account
+    const accountCheck = await pool.query(
+      'SELECT account_id FROM account WHERE account_id = $1 AND user_id = $2',
+      [accountId, userId]
+    );
+    if (accountCheck.rows.length === 0) {
+      // Fallback to an existing account for user
+      const fallback = await pool.query(
+        'SELECT account_id FROM account WHERE user_id = $1 ORDER BY account_id LIMIT 1',
+        [userId]
+      );
+      if (fallback.rows.length === 0) {
+        const created = await pool.query(
+          `INSERT INTO account (user_id, account_name, account_type, balance)
+           VALUES ($1, $2, $3, 0)
+           RETURNING account_id`,
+          [userId, 'Default Account', 'cash']
+        );
+        accountId = created.rows[0].account_id;
+      } else {
+        accountId = fallback.rows[0].account_id;
+      }
+    }
+
+    // Ensure category exists
+    let categoryId = null;
+    const categoryName = category && category.trim() ? category : 'Uncategorized';
+    let cat = await pool.query(
+      'SELECT category_id FROM category WHERE user_id = $1 AND category_name = $2',
+      [userId, categoryName]
+    );
+    if (cat.rows.length === 0) {
+      cat = await pool.query(
+        `INSERT INTO category (user_id, category_name, category_type)
+         VALUES ($1, $2, $3)
+         RETURNING category_id`,
+        [userId, categoryName, type === 'income' ? 'income' : 'expense']
+      );
+    }
+    categoryId = cat.rows[0].category_id;
+
+    const noteValue = description && description.trim() ? description.trim() : null;
+
+    const updated = await pool.query(
+      `UPDATE transaction
+       SET account_id = $1,
+           category_id = $2,
+           amount = $3,
+           transaction_type = $4,
+           transaction_date = $5,
+           note = $6
+       WHERE transaction_id = $7
+       RETURNING transaction_id AS id, amount, transaction_type AS type, transaction_date AS date, note AS description`,
+      [accountId, categoryId, amount, type, date, noteValue, transactionId]
+    );
+
+    res.json(updated.rows[0]);
+  } catch (error) {
+    console.error('Error updating transaction:', error);
+    res.status(500).json({ error: 'Failed to update transaction', details: error.message });
+  }
+});
+
+// Delete transaction
+app.delete('/api/transactions/:id', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const transactionId = Number(req.params.id);
+
+    if (!transactionId || Number.isNaN(transactionId)) {
+      return res.status(400).json({ error: 'Invalid transaction id' });
+    }
+
+    // Ensure the transaction belongs to the user
+    const existingTx = await pool.query(
+      `SELECT t.transaction_id
+       FROM transaction t
+       JOIN account a ON t.account_id = a.account_id
+       WHERE t.transaction_id = $1 AND a.user_id = $2`,
+      [transactionId, userId]
+    );
+
+    if (existingTx.rows.length === 0) {
+      return res.status(404).json({ error: 'Transaction not found' });
+    }
+
+    await pool.query('DELETE FROM transaction WHERE transaction_id = $1', [transactionId]);
+
+    res.status(204).send();
+  } catch (error) {
+    console.error('Error deleting transaction:', error);
+    res.status(500).json({ error: 'Failed to delete transaction', details: error.message });
+  }
+});
+
+// Get user categories
+app.get('/api/categories', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { type } = req.query; // Optional filter: 'expense' or 'income'
+    
+    let query = `SELECT category_id, category_name, category_type, description
+                 FROM category
+                 WHERE user_id = $1`;
+    const params = [userId];
+    
+    // Filter by category type if specified (case-insensitive)
+    if (type) {
+      const normalizedType = type.toLowerCase().trim();
+      if (normalizedType === 'expense' || normalizedType === 'income') {
+        query += ` AND LOWER(TRIM(category_type)) = $2`;
+        params.push(normalizedType);
+      }
+    }
+    
+    query += ` ORDER BY category_name`;
+    
+    const { rows } = await pool.query(query, params);
+    res.json(rows);
+  } catch (error) {
+    console.error('Error fetching categories:', error);
+    res.status(500).json({ error: 'Failed to fetch categories' });
   }
 });
 
@@ -408,13 +639,21 @@ app.get('/api/budgets', authenticate, async (req, res) => {
               b.end_date,
               c.category_name,
               c.category_type,
-              COALESCE(SUM(t.amount) FILTER (WHERE t.transaction_type = 'expense'), 0) AS spent
+              c.description,
+              COALESCE(
+                (SELECT SUM(t.amount)
+                 FROM transaction t
+                 JOIN account a ON t.account_id = a.account_id
+                 WHERE t.category_id = b.category_id
+                   AND t.transaction_type = 'expense'
+                   AND t.transaction_date >= b.start_date
+                   AND t.transaction_date <= b.end_date
+                   AND a.user_id = $1
+                ), 0
+              ) AS spent
        FROM budget b
        JOIN category c ON b.category_id = c.category_id
-       LEFT JOIN transaction t ON t.category_id = c.category_id
-         AND t.transaction_date BETWEEN b.start_date AND b.end_date
        WHERE b.user_id = $1
-       GROUP BY b.budget_id, b.amount_limit, b.start_date, b.end_date, c.category_name, c.category_type
        ORDER BY b.start_date DESC`,
       [userId]
     );
@@ -426,17 +665,118 @@ app.get('/api/budgets', authenticate, async (req, res) => {
   }
 });
 
+// Check for overlapping budgets
+app.get('/api/budgets/check-overlap', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { category_name, start_date, end_date } = req.query;
+
+    if (!category_name || !start_date || !end_date) {
+      return res.json({ hasOverlap: false });
+    }
+
+    // Get category_id
+    const catResult = await pool.query(
+      'SELECT category_id FROM category WHERE user_id = $1 AND category_name = $2',
+      [userId, category_name]
+    );
+
+    if (catResult.rows.length === 0) {
+      return res.json({ hasOverlap: false });
+    }
+
+    const categoryId = catResult.rows[0].category_id;
+
+    // Check for overlapping budgets
+    const overlapResult = await pool.query(
+      `SELECT COUNT(*) as count
+       FROM budget
+       WHERE user_id = $1
+         AND category_id = $2
+         AND (
+           (start_date <= $3 AND end_date >= $3)
+           OR (start_date <= $4 AND end_date >= $4)
+           OR (start_date >= $3 AND end_date <= $4)
+         )`,
+      [userId, categoryId, start_date, end_date]
+    );
+
+    const hasOverlap = parseInt(overlapResult.rows[0].count) > 0;
+    res.json({ hasOverlap });
+  } catch (error) {
+    console.error('Error checking budget overlap:', error);
+    res.status(500).json({ error: 'Failed to check budget overlap' });
+  }
+});
+
+// Get upcoming budgets for dashboard reminders (current month only)
+app.get('/api/dashboard/upcoming', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const now = new Date();
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+
+    const { rows } = await pool.query(
+      `SELECT b.budget_id AS id,
+              c.category_name AS title,
+              b.amount_limit AS amount_limit,
+              b.end_date AS due_date,
+              COALESCE(
+                (SELECT SUM(t.amount)
+                 FROM transaction t
+                 JOIN account a ON t.account_id = a.account_id
+                 WHERE t.category_id = b.category_id
+                   AND t.transaction_type = 'expense'
+                   AND t.transaction_date >= b.start_date
+                   AND t.transaction_date <= b.end_date
+                   AND a.user_id = $1
+                ), 0
+              ) AS spent
+       FROM budget b
+       JOIN category c ON b.category_id = c.category_id
+       WHERE b.user_id = $1
+         AND b.start_date <= $2
+         AND b.end_date >= $2
+         AND (
+           (b.start_date >= $3 AND b.start_date <= $4)
+           OR (b.end_date >= $3 AND b.end_date <= $4)
+           OR (b.start_date <= $3 AND b.end_date >= $4)
+         )
+       ORDER BY b.end_date ASC
+       LIMIT 5`,
+      [userId, now, monthStart, monthEnd]
+    );
+
+    res.json(rows);
+  } catch (error) {
+    console.error('Error fetching upcoming budgets:', error);
+    res.status(500).json({ error: 'Failed to fetch upcoming budgets' });
+  }
+});
+
 app.post('/api/budgets', authenticate, async (req, res) => {
   try {
     const { userId } = req.user;
-    const { category_name, amount_limit, category_type, start_date, end_date } =
+    const { category_name, amount_limit, category_type, start_date, end_date, description } =
       req.body;
 
+    if (!category_name || !amount_limit || !start_date || !end_date) {
+      return res.status(400).json({ error: 'Category name, amount limit, start date, and end date are required' });
+    }
+
+    if (new Date(start_date) > new Date(end_date)) {
+      return res.status(400).json({ error: 'Start date must be before end date' });
+    }
+
+    // Check if category exists, create it if it doesn't (for predefined expense categories)
     let cat = await pool.query(
       'SELECT category_id FROM category WHERE user_id = $1 AND category_name = $2',
       [userId, category_name]
     );
+    
     if (cat.rows.length === 0) {
+      // Create the category if it doesn't exist (for predefined expense categories)
       cat = await pool.query(
         `INSERT INTO category (user_id, category_name, category_type)
          VALUES ($1, $2, $3)
@@ -444,7 +784,34 @@ app.post('/api/budgets', authenticate, async (req, res) => {
         [userId, category_name, category_type || 'expense']
       );
     }
+
     const categoryId = cat.rows[0].category_id;
+
+    // Check for overlapping budgets
+    const overlapCheck = await pool.query(
+      `SELECT COUNT(*) as count
+       FROM budget
+       WHERE user_id = $1
+         AND category_id = $2
+         AND (
+           (start_date <= $3 AND end_date >= $3)
+           OR (start_date <= $4 AND end_date >= $4)
+           OR (start_date >= $3 AND end_date <= $4)
+         )`,
+      [userId, categoryId, start_date, end_date]
+    );
+
+    if (parseInt(overlapCheck.rows[0].count) > 0) {
+      return res.status(400).json({ error: 'A budget for this category already exists in the selected date range' });
+    }
+
+    // Update category description if provided
+    if (description && description.trim()) {
+      await pool.query(
+        `UPDATE category SET description = $1 WHERE category_id = $2`,
+        [description.trim(), categoryId]
+      );
+    }
 
     const insert = await pool.query(
       `INSERT INTO budget (user_id, category_id, amount_limit, start_date, end_date)
@@ -456,7 +823,132 @@ app.post('/api/budgets', authenticate, async (req, res) => {
     res.status(201).json({ budget_id: insert.rows[0].budget_id });
   } catch (error) {
     console.error('Error creating budget:', error);
-    res.status(500).json({ error: 'Failed to create budget' });
+    res.status(500).json({ error: 'Failed to create budget', details: error.message });
+  }
+});
+
+// Update budget
+app.put('/api/budgets/:id', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const budgetId = Number(req.params.id);
+    const { category_name, amount_limit, category_type, start_date, end_date, description } =
+      req.body;
+
+    if (!budgetId || Number.isNaN(budgetId)) {
+      return res.status(400).json({ error: 'Invalid budget id' });
+    }
+
+    if (!category_name || !amount_limit || !start_date || !end_date) {
+      return res.status(400).json({ error: 'Category name, amount limit, start date, and end date are required' });
+    }
+
+    if (new Date(start_date) > new Date(end_date)) {
+      return res.status(400).json({ error: 'Start date must be before end date' });
+    }
+
+    // Ensure budget belongs to user
+    const existingBudget = await pool.query(
+      `SELECT budget_id, category_id
+       FROM budget
+       WHERE budget_id = $1 AND user_id = $2`,
+      [budgetId, userId]
+    );
+
+    if (existingBudget.rows.length === 0) {
+      return res.status(404).json({ error: 'Budget not found' });
+    }
+
+    // Check or create category
+    let cat = await pool.query(
+      'SELECT category_id FROM category WHERE user_id = $1 AND category_name = $2',
+      [userId, category_name]
+    );
+
+    if (cat.rows.length === 0) {
+      cat = await pool.query(
+        `INSERT INTO category (user_id, category_name, category_type)
+         VALUES ($1, $2, $3)
+         RETURNING category_id`,
+        [userId, category_name, category_type || 'expense']
+      );
+    }
+
+    const categoryId = cat.rows[0].category_id;
+
+    // Check for overlapping budgets (excluding this budget)
+    const overlapCheck = await pool.query(
+      `SELECT COUNT(*) as count
+       FROM budget
+       WHERE user_id = $1
+         AND category_id = $2
+         AND budget_id <> $3
+         AND (
+           (start_date <= $4 AND end_date >= $4)
+           OR (start_date <= $5 AND end_date >= $5)
+           OR (start_date >= $4 AND end_date <= $5)
+         )`,
+      [userId, categoryId, budgetId, start_date, end_date]
+    );
+
+    if (parseInt(overlapCheck.rows[0].count) > 0) {
+      return res.status(400).json({ error: 'A budget for this category already exists in the selected date range' });
+    }
+
+    // Update category description if provided
+    if (description && description.trim()) {
+      await pool.query(
+        `UPDATE category SET description = $1 WHERE category_id = $2`,
+        [description.trim(), categoryId]
+      );
+    }
+
+    const updated = await pool.query(
+      `UPDATE budget
+       SET category_id = $1,
+           amount_limit = $2,
+           start_date = $3,
+           end_date = $4
+       WHERE budget_id = $5 AND user_id = $6
+       RETURNING budget_id`,
+      [categoryId, amount_limit, start_date, end_date, budgetId, userId]
+    );
+
+    res.json({ budget_id: updated.rows[0].budget_id });
+  } catch (error) {
+    console.error('Error updating budget:', error);
+    res.status(500).json({ error: 'Failed to update budget', details: error.message });
+  }
+});
+
+// Delete budget
+app.delete('/api/budgets/:id', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const budgetId = Number(req.params.id);
+
+    if (!budgetId || Number.isNaN(budgetId)) {
+      return res.status(400).json({ error: 'Invalid budget id' });
+    }
+
+    // Ensure budget belongs to user
+    const existingBudget = await pool.query(
+      `SELECT budget_id
+       FROM budget
+       WHERE budget_id = $1 AND user_id = $2`,
+      [budgetId, userId]
+    );
+
+    if (existingBudget.rows.length === 0) {
+      return res.status(404).json({ error: 'Budget not found' });
+    }
+
+    await pool.query('DELETE FROM budget WHERE budget_id = $1', [budgetId]);
+
+    res.status(204).send();
+  } catch (error) {
+    console.error('Error deleting budget:', error);
+    res.status(500).json({ error: 'Failed to delete budget', details: error.message });
   }
 });
 
@@ -558,6 +1050,23 @@ app.get('/api/reports/yearly', authenticate, async (req, res) => {
     console.error('Error fetching yearly reports:', error);
     res.status(500).json({ error: 'Failed to fetch yearly reports' });
   }
+});
+
+// Graceful shutdown
+process.on('SIGTERM', () => {
+  console.log('SIGTERM signal received: closing HTTP server');
+  pool.end(() => {
+    console.log('Database pool closed');
+    process.exit(0);
+  });
+});
+
+process.on('SIGINT', () => {
+  console.log('SIGINT signal received: closing HTTP server');
+  pool.end(() => {
+    console.log('Database pool closed');
+    process.exit(0);
+  });
 });
 
 app.listen(PORT, () => {

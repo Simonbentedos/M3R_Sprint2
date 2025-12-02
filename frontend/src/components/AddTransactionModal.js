@@ -36,8 +36,26 @@ const AddTransactionModal = ({ onClose, onSuccess }) => {
   const [category, setCategory] = useState('');
   const [description, setDescription] = useState('');
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [accountId, setAccountId] = useState('');
+  const [accounts, setAccounts] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  React.useEffect(() => {
+    fetchAccounts();
+  }, []);
+
+  const fetchAccounts = async () => {
+    try {
+      const response = await api.get('/accounts');
+      setAccounts(response.data || []);
+      if (response.data && response.data.length > 0) {
+        setAccountId(response.data[0].account_id);
+      }
+    } catch (err) {
+      console.error('Error fetching accounts:', err);
+    }
+  };
 
   const formatDateForDisplay = (dateString) => {
     const date = new Date(dateString);
@@ -56,12 +74,19 @@ const AddTransactionModal = ({ onClose, onSuccess }) => {
     setLoading(true);
 
     try {
+      if (!category || category.trim() === '') {
+        setError('Budget Category is required');
+        setLoading(false);
+        return;
+      }
+
       const transactionData = {
         type,
         amount: parseFloat(amount),
-        category: category || null,
-        description: description || null,
-        date: date
+        category: category.trim(),
+        description: description && description.trim() ? description.trim() : null,
+        date: date,
+        account_id: accountId || null
       };
 
       try {
@@ -126,7 +151,7 @@ const AddTransactionModal = ({ onClose, onSuccess }) => {
           </div>
 
           <div className="form-group">
-            <label htmlFor="amount">Amount</label>
+            <label htmlFor="amount">Amount <span style={{color: 'red'}}>*</span></label>
             <div className="amount-input-container">
               <span className="currency-symbol">{CURRENCY}</span>
               <input
@@ -146,14 +171,31 @@ const AddTransactionModal = ({ onClose, onSuccess }) => {
           </div>
 
           <div className="form-group">
-            <label htmlFor="category">Category</label>
+            <label htmlFor="account">Account</label>
+            <select
+              id="account"
+              className="form-select"
+              value={accountId}
+              onChange={(e) => setAccountId(e.target.value)}
+            >
+              {accounts.map((acc) => (
+                <option key={acc.account_id} value={acc.account_id}>
+                  {acc.account_name} ({acc.account_type})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-group">
+            <label htmlFor="category">Budget Category <span style={{color: 'red'}}>*</span></label>
               <select
                 id="category"
                 className="form-select"
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
+                required
               >
-                <option value="">Select a category</option>
+                <option value="">Select a budget category</option>
                 {(type === 'income' ? incomeCategories : expenseCategories).map((cat) => (
                   <option key={cat} value={cat}>{cat}</option>
                 ))}
@@ -173,7 +215,7 @@ const AddTransactionModal = ({ onClose, onSuccess }) => {
           </div>
 
           <div className="form-group">
-            <label htmlFor="date">Date</label>
+            <label htmlFor="date">Date <span style={{color: 'red'}}>*</span></label>
             <div className="date-input-container">
               <input
                 type="date"

@@ -122,6 +122,37 @@
   color: #e74c3c;
 }
 
+.reminder-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.reminder-buttons {
+  display: flex;
+  flex-direction: row;
+  gap: 8px;
+  align-items: flex-end;
+}
+
+.btn-icon {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  color: #3498db;
+}
+
+.btn-icon:hover {
+  transform: translateY(-1px);
+}
+
+.btn-icon.danger {
+  color: #e74c3c;
+}
+
 .loading {
   text-align: center;
   padding: 40px;

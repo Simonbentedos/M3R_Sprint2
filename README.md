@@ -7,7 +7,7 @@ A full-stack personal finance tracking application built with React and Node.js,
 - **Dashboard**: View key financial metrics, monthly budget, spending categories, and upcoming reminders
 - **Transaction History**: Track all income and expenses with search and filter capabilities
 - **Reports**: Analyze spending patterns with monthly and yearly charts
-- **Reminders**: Set up payment reminders for bills and upcoming expenses
+- **Reminders**: Set up payment reminders for bills and upcoming expenses (to be revised / subject to consulation)
 
 ## Tech Stack
 
